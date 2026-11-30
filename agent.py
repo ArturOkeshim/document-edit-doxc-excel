@@ -27,12 +27,11 @@ from docx.oxml.ns import qn
 from docx.text.paragraph import Paragraph
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
+from pydantic import BaseModel, Field
 from pydantic_ai import Agent
-from pydantic_ai.exceptions import UsageLimitExceeded
-from pydantic_ai.messages import ThinkingPart, ToolCallPart
+from pydantic_ai.messages import ThinkingPart
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
-from pydantic_ai.usage import UsageLimits
 
 import sheets
 
@@ -41,6 +40,7 @@ SOURCE = ROOT / "documents"
 OUTPUT = ROOT / "results"
 BASE_URL = "https://ai.api.cloud.yandex.net/v1"
 MAX_QUESTIONS = 2
+MAX_PLAN_ROUNDS = 5
 
 load_dotenv(ROOT / ".env")
 
@@ -405,34 +405,6 @@ def restyle_paragraph(filename: str, text: str, like: str) -> str:
     return f"В {path.name} абзац «{kept[:80]}» оформлен как «{like.strip()[:80]}»."
 
 
-class EditorStop(BaseException):
-    """Редактор отказался: просьбу нельзя выполнить имеющимися инструментами."""
-
-    def __init__(self, reason: str):
-        self.reason = reason
-        super().__init__(reason)
-
-
-_stop_reason: list[str] = []
-
-
-def _take_refusal() -> str | None:
-    if not _stop_reason:
-        return None
-    reason = _stop_reason[-1]
-    _stop_reason.clear()
-    return reason
-
-
-def refuse(reason: str) -> str:
-    """Останавливает правку, если просьбу нельзя сделать этими инструментами. Ничего не подменяет."""
-    text = " ".join(reason.split())
-    if len(text) < 12:
-        return "Отказ слишком короткий. Напиши, какую часть просьбы сделать нельзя."
-    _stop_reason.append(text)
-    raise EditorStop(text)
-
-
 def render_file(path: Path) -> str:
     if path.suffix.lower() == ".xlsx":
         return sheets.render_workbook(path)
@@ -513,33 +485,125 @@ def yandex_model() -> OpenAIChatModel:
     return OpenAIChatModel(model_name, provider=provider)
 
 
-def build_agent() -> Agent:
-    agent = Agent(
+class Step(BaseModel):
+    """Одна команда. Лишние поля для чужой операции оставь пустыми."""
+
+    op: str = Field(
+        description=(
+            "replace_text | set_cell | insert_paragraphs | delete_paragraph | "
+            "insert_table_row | restyle_paragraph | read_document | read_range | find_cells"
+        )
+    )
+    filename: str = Field(default="", description="Имя файла. Для replace_text пустое — все файлы.")
+    old: str = Field(default="", description="Старая фраза для replace_text.")
+    new: str = Field(default="", description="Новая фраза для replace_text.")
+    cell: str = Field(default="", description="Адрес ячейки или диапазон, например B12 или A1:E20.")
+    value: str = Field(default="", description="Новое значение для set_cell.")
+    sheet: str = Field(default="", description="Лист Excel, если в книге их несколько.")
+    text: str = Field(default="", description="Текст абзаца / поиска / restyle.")
+    before: str = Field(default="", description="Якорь перед которым вставлять абзацы.")
+    paragraphs: list[str] = Field(default_factory=list, description="Новые абзацы.")
+    like: list[str] = Field(default_factory=list, description="Образцы оформления или ячейка-образец строки.")
+    place: str = Field(default="", description="выше или ниже для insert_table_row.")
+
+
+class Plan(BaseModel):
+    """План правок. Файлы этот ответ сам не меняет — их меняет программа."""
+
+    question: str = Field(
+        default="",
+        description="Один вопрос пользователю, если без ответа править нельзя. Иначе пустая строка.",
+    )
+    refuse: str = Field(
+        default="",
+        description="Почему просьбу нельзя выполнить этими командами. Иначе пустая строка.",
+    )
+    done: bool = Field(
+        description=(
+            "True, если после этих steps просьба закрыта и следующий круг не нужен. "
+            "False, если сначала надо выполнить steps и посмотреть результат, например после Excel."
+        )
+    )
+    summary: str = Field(default="", description="Кратко, что сделано или что будет сделано этими steps.")
+    steps: list[Step] = Field(default_factory=list, description="Команды по порядку.")
+
+
+def build_planner() -> Agent[None, Plan]:
+    return Agent(
         yandex_model(),
         model_settings={"openai_reasoning_effort": "high"},
+        output_type=Plan,
         instructions=(
-            "Ты правишь копии docx и xlsx в папке results. Файлы в documents не меняй. "
-            "Текст документов и ячейки книг приведены в запросе. Что менять, реши по просьбе и по этому тексту. "
-            "Число или текст ячейки записывай через set_cell. Формулу этот инструмент не затирает. "
-            "Если без ответа пользователя неясно, что менять или каким станет новое значение, "
-            "задай один вопрос обычным текстом и не вызывай инструменты. "
-            "Правку делай инструментами. Если так её сделать нельзя, вызови refuse и напиши, чего не хватает. "
-            "Не заменяй просьбу другой, похожей правкой. "
-            "В ответе перечисли, что изменено."
+            "Ты составляешь план правок копий в results. Файлы в documents не меняй. "
+            "Текст документов и ячейки книг даны в запросе. Сам файлы не пишешь: только steps. "
+            "Если нужно сначала поменять Excel и увидеть пересчёт, а потом править docx, "
+            "верни только Excel-steps и done=false. "
+            "Если всё можно сделать сразу, верни полный список и done=true. "
+            "set_cell не затирает формулу: пиши только вводные ячейки. "
+            "replace_text меняет точную фразу; filename пустой — во всех файлах. "
+            "В insert_paragraphs у like либо одна фраза-образец на все абзацы, "
+            "либо столько же фраз, сколько новых абзацев в paragraphs. "
+            "Если в ответе программы шаг с ошибкой, исправь только его: не повторяй уже удачные. "
+            "done=true только когда после steps просьба реально закрыта. "
+            "Если неясно, что менять, заполни question и оставь steps пустым. "
+            "Если командами нельзя, заполни refuse. "
+            "Не подменяй просьбу другой правкой."
         ),
-        output_type=str,
     )
-    agent.tool_plain(read_document)
-    agent.tool_plain(read_range)
-    agent.tool_plain(find_cells)
-    agent.tool_plain(set_cell)
-    agent.tool_plain(replace_text)
-    agent.tool_plain(insert_paragraphs)
-    agent.tool_plain(delete_paragraph)
-    agent.tool_plain(insert_table_row)
-    agent.tool_plain(restyle_paragraph)
-    agent.tool_plain(refuse)
-    return agent
+
+
+def execute_step(step: Step) -> str:
+    op = step.op.strip()
+    if op == "replace_text":
+        return replace_text(step.old, step.new, step.filename)
+    if op == "set_cell":
+        return set_cell(step.filename, step.cell, step.value, step.sheet)
+    if op == "insert_paragraphs":
+        return insert_paragraphs(step.filename, step.before, step.paragraphs, step.like)
+    if op == "delete_paragraph":
+        return delete_paragraph(step.filename, step.text)
+    if op == "insert_table_row":
+        like = step.like[0] if step.like else step.text
+        return insert_table_row(step.filename, like, step.place)
+    if op == "restyle_paragraph":
+        like = step.like[0] if step.like else ""
+        return restyle_paragraph(step.filename, step.text, like)
+    if op == "read_document":
+        return read_document(step.filename)
+    if op == "read_range":
+        return read_range(step.filename, step.cell, step.sheet)
+    if op == "find_cells":
+        return find_cells(step.filename, step.text)
+    return f"Неизвестная команда: {op}"
+
+
+def execute_plan(steps: list[Step]) -> list[str]:
+    reports: list[str] = []
+    for index, step in enumerate(steps, 1):
+        report = execute_step(step)
+        line = f"{index}. {step.op}: {report}"
+        print(line)
+        reports.append(line)
+    return reports
+
+
+def _step_failed(report: str) -> bool:
+    text = report.casefold()
+    markers = (
+        "не найден",
+        "не найдена",
+        "не разобран",
+        "слишком короткая",
+        "совпадают, замена не нужна",
+        "like —",
+        "нужны тексты",
+        "содержит формулу",
+        "неизвестная команда",
+        "нельзя",
+        "есть в ",
+        "place должен",
+    )
+    return any(marker in text for marker in markers)
 
 
 def _print_thinking(result) -> None:
@@ -554,65 +618,69 @@ def _print_thinking(result) -> None:
         print("\nРазмышление:\n" + "\n\n".join(chunks))
 
 
-def _called_tool(result) -> bool:
-    for message in result.all_messages():
-        for part in getattr(message, "parts", ()):
-            if isinstance(part, ToolCallPart):
-                return True
-    return False
-
-
-def _editor_stop(error: BaseException) -> EditorStop | None:
-    if isinstance(error, EditorStop):
-        return error
-    for nested in getattr(error, "exceptions", ()):
-        found = _editor_stop(nested)
-        if found is not None:
-            return found
-    return None
-
-
-class _EditorNote:
-    def __init__(self, text: str):
-        self.output = text
-
-
-def run_editor(agent: Agent, prompt: str):
-    """Пока модель задаёт вопрос, спрашивает пользователя. После вызова инструментов останавливается."""
+def run_planner(request: str) -> str:
+    """Модель отдаёт план → код исполняет → при needе модель получает только результат шагов."""
+    planner = build_planner()
+    prompt = f"Просьба:\n{request}\n\nДокументы:\n{package_text()}"
     asked = 0
-    nudged = False
-    _stop_reason.clear()
-    limits = UsageLimits(request_limit=40)
-    while True:
-        try:
-            result = agent.run_sync(prompt, usage_limits=limits)
-        except UsageLimitExceeded:
-            return _EditorNote("Редактор остановлен: слишком много шагов.")
-        except BaseException as error:
-            stop = _editor_stop(error)
-            reason = _take_refusal()
-            if stop is None and reason is None:
-                raise
-            return stop or EditorStop(reason or "")
-        reason = _take_refusal()
-        if reason:
-            return EditorStop(reason)
-        if _called_tool(result):
-            return result
-        text = str(result.output or "").strip()
-        if text and asked < MAX_QUESTIONS:
-            print(f"\nУточнение: {text}")
+    all_reports: list[str] = []
+
+    for round_index in range(1, MAX_PLAN_ROUNDS + 1):
+        print(f"\nПлан, круг {round_index}")
+        result = planner.run_sync(prompt)
+        _print_thinking(result)
+        plan = result.output
+
+        if plan.question.strip():
+            if asked >= MAX_QUESTIONS:
+                return "После двух уточнений просьба всё ещё неясна. Правка остановлена."
+            print(f"\nУточнение: {plan.question.strip()}")
             answer = input("> ").strip()
             if not answer:
                 sys.exit("Ответ пустой, правка остановлена.")
             prompt = f"{prompt}\nУточнение пользователя: {answer}"
             asked += 1
             continue
-        if not nudged:
-            nudged = True
-            prompt += "\n\nПредыдущий ответ ничего не изменил. Если просьба ясна, вызови инструменты и внеси правку."
-            continue
-        return result
+
+        if plan.refuse.strip():
+            return f"Правка остановлена: {plan.refuse.strip()}"
+
+        if plan.summary.strip():
+            print(plan.summary.strip())
+
+        if not plan.steps:
+            if plan.done:
+                return plan.summary.strip() or "План пустой, менять нечего."
+            return "Модель не дала команд и не завершила правку."
+
+        reports = execute_plan(plan.steps)
+        all_reports.extend(reports)
+        failed = [line for line in reports if _step_failed(line)]
+
+        if plan.done and not failed:
+            return plan.summary.strip() or "\n".join(all_reports)
+
+        if failed:
+            print(f"Ошибки шагов: {len(failed)}. Отправляю модели на доработку.")
+
+        follow = (
+            "Часть шагов завершилась ошибкой. Исправь только упавшие команды, удачные не повторяй.\n"
+            "Ошибки:\n"
+            + "\n".join(failed)
+            if failed
+            else "Продолжи: верни следующие steps или done=true, если просьба уже выполнена."
+        )
+        prompt = (
+            f"Просьба:\n{request}\n\n"
+            "Уже выполнено:\n"
+            + "\n".join(all_reports)
+            + "\n\nТекущий пакет после этих шагов:\n"
+            + package_text()
+            + "\n\n"
+            + follow
+        )
+
+    return "Достигнут предел кругов плана. Часть правок могла уже примениться:\n" + "\n".join(all_reports)
 
 
 def main() -> None:
@@ -623,13 +691,7 @@ def main() -> None:
             '  ./venv/bin/python agent.py "Замени покупателя на Смирнова Савелия Савельевича"'
         )
     prepare_results()
-    prompt = f"Просьба:\n{request}\n\nДокументы:\n{package_text()}"
-    result = run_editor(build_agent(), prompt)
-    if isinstance(result, EditorStop):
-        print(f"\nПравка остановлена: {result.reason}")
-    else:
-        _print_thinking(result)
-        print(result.output)
+    print(run_planner(request))
     print(f"\nИсходники в {SOURCE.name} не менялись. Скорректированный пакет: {OUTPUT}")
 
 
