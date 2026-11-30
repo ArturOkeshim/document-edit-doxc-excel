@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Правка пакета документов</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="layout">
+    <aside class="side">
+      <h1>Пакет</h1>
+      <p class="muted">Загрузите docx и xlsx. Можно скачать файлы по одному или ZIP.</p>
+
+      <label class="upload">
+        <input id="file-input" type="file" multiple accept=".docx,.xlsx,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" />
+        <span id="upload-label">Выбрать файлы</span>
+      </label>
+      <p id="upload-status" class="muted status" aria-live="polite"></p>
+
+      <h2 class="side-title">Версии</h2>
+      <ul id="versions" class="versions"></ul>
+
+      <h2 class="side-title">Файлы</h2>
+      <ul id="files" class="files"></ul>
+      <button id="zip-btn" type="button" class="secondary" disabled>Скачать ZIP</button>
+    </aside>
+    <main class="chat">
+      <header class="chat-head">
+        <div class="chat-head-row">
+          <h2>Чат</h2>
+          <div class="chat-actions">
+            <button id="debug-report-btn" type="button" class="secondary compact">Отчёт об ошибке</button>
+          </div>
+        </div>
+      </header>
+      <div id="messages" class="messages"></div>
+      <div id="progress" class="progress hidden">
+        <div class="progress-label">
+          <span id="progress-text">Идёт правка…</span>
+          <span id="progress-time"></span>
+        </div>
+        <div class="progress-bar"><i id="progress-fill"></i></div>
+        <ul id="progress-events" class="progress-events"></ul>
+      </div>
+      <div id="status-banner" class="status-banner" role="status" aria-live="polite"></div>
+      <form id="composer" class="composer">
+        <textarea id="input" rows="3" placeholder="Сначала загрузите документы"></textarea>
+        <button id="send-btn" type="submit" disabled>Отправить</button>
+      </form>
+    </main>
+    <aside class="side side-right">
+      <h2 class="side-heading">Чаты</h2>
+      <button id="new-chat-btn" type="button" class="secondary">Новый чат</button>
+      <ul id="chats" class="chats"></ul>
+    </aside>
+  </div>
+
+  <div id="confirm-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+    <div class="modal-card">
+      <h3 id="confirm-title">Внимание</h3>
+      <p id="confirm-text" class="muted"></p>
+      <div class="modal-actions">
+        <button id="confirm-cancel" type="button" class="secondary compact">Отмена</button>
+        <button id="confirm-ok" type="button">Продолжить</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

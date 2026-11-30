@@ -1,5 +1,6 @@
 documents/
 __pycache__/
 results/
+data/
 .env
 venv/

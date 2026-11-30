@@ -46,6 +46,41 @@ load_dotenv(ROOT / ".env")
 
 # Инструменты могут сработать параллельно и писать в один и тот же docx.
 _write_lock = threading.Lock()
+_tls = threading.local()
+
+
+def current_source() -> Path:
+    return getattr(_tls, "source", SOURCE)
+
+
+def current_output() -> Path:
+    return getattr(_tls, "output", OUTPUT)
+
+
+class bind_workspace:
+    """На время правки подменяет папки documents/results для текущего потока."""
+
+    def __init__(self, source: Path, output: Path):
+        self.source = source
+        self.output = output
+        self._old: tuple[Path | None, Path | None] = (None, None)
+
+    def __enter__(self):
+        self._old = (getattr(_tls, "source", None), getattr(_tls, "output", None))
+        _tls.source = self.source
+        _tls.output = self.output
+        return self
+
+    def __exit__(self, *args) -> None:
+        old_source, old_output = self._old
+        if old_source is None:
+            if hasattr(_tls, "source"):
+                del _tls.source
+            if hasattr(_tls, "output"):
+                del _tls.output
+        else:
+            _tls.source = old_source
+            _tls.output = old_output
 
 
 def package_files(folder: Path) -> list[Path]:
@@ -60,12 +95,12 @@ def package_files(folder: Path) -> list[Path]:
 
 def prepare_results() -> None:
     """Копирует исходные docx и xlsx в results/, чтобы правка не задевала documents/."""
-    originals = package_files(SOURCE)
+    originals = package_files(current_source())
     if not originals:
-        sys.exit(f"В {SOURCE} нет docx и xlsx.")
-    OUTPUT.mkdir(parents=True, exist_ok=True)
+        sys.exit(f"В {current_source()} нет docx и xlsx.")
+    current_output().mkdir(parents=True, exist_ok=True)
     for path in originals:
-        shutil.copy2(path, OUTPUT / path.name)
+        shutil.copy2(path, current_output() / path.name)
 
 
 HEADER_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/header"
@@ -133,12 +168,12 @@ def _save_docx(document: Document, path: Path) -> None:
 
 
 def _result_file(filename: str) -> Path | None:
-    path = OUTPUT / Path(filename.strip()).name
+    path = current_output() / Path(filename.strip()).name
     return path if path.is_file() and path.suffix.lower() == ".docx" else None
 
 
 def _package_file(filename: str) -> Path | None:
-    path = OUTPUT / Path(filename.strip()).name
+    path = current_output() / Path(filename.strip()).name
     return path if path.is_file() and path.suffix.lower() in {".docx", ".xlsx"} else None
 
 
@@ -159,12 +194,12 @@ def replace_text(old: str, new: str, filename: str = "") -> str:
         return "Старая и новая фразы совпадают, замена не нужна."
 
     if filename.strip():
-        paths = [OUTPUT / Path(filename.strip()).name]
+        paths = [current_output() / Path(filename.strip()).name]
         missing = [path.name for path in paths if not path.is_file() or path.suffix.lower() not in {".docx", ".xlsx"}]
         if missing:
             return f"Файл не найден в results: {', '.join(missing)}"
     else:
-        paths = package_files(OUTPUT)
+        paths = package_files(current_output())
 
     changed: list[str] = []
     untouched: list[str] = []
@@ -458,7 +493,7 @@ def set_cell(filename: str, cell: str, value: str, sheet: str = "") -> str:
 
 
 def package_text() -> str:
-    files = package_files(OUTPUT)
+    files = package_files(current_output())
     if not files:
         return "В results нет docx и xlsx."
     return "\n\n".join(f"## {render_file(path)}" for path in files)
@@ -468,7 +503,7 @@ def yandex_model() -> OpenAIChatModel:
     api_key = os.getenv("YANDEX_API_KEY", "").strip()
     folder_id = os.getenv("YANDEX_FOLDER_ID", "").strip()
     if not api_key or not folder_id:
-        sys.exit(
+        raise RuntimeError(
             "В .env нужны YANDEX_API_KEY и YANDEX_FOLDER_ID.\n"
             "Ключ — API-ключ сервисного аккаунта с доступом к Yandex AI Studio.\n"
             "Рядом с ключом укажи идентификатор каталога."
@@ -577,12 +612,15 @@ def execute_step(step: Step) -> str:
     return f"Неизвестная команда: {op}"
 
 
-def execute_plan(steps: list[Step]) -> list[str]:
+def execute_plan(steps: list[Step], on_event=None) -> list[str]:
     reports: list[str] = []
     for index, step in enumerate(steps, 1):
         report = execute_step(step)
         line = f"{index}. {step.op}: {report}"
-        print(line)
+        if on_event:
+            on_event(line)
+        else:
+            print(line)
         reports.append(line)
     return reports
 
@@ -618,50 +656,122 @@ def _print_thinking(result) -> None:
         print("\nРазмышление:\n" + "\n\n".join(chunks))
 
 
-def run_planner(request: str) -> str:
-    """Модель отдаёт план → код исполняет → при needе модель получает только результат шагов."""
+class PlannerResult(BaseModel):
+    status: str = Field(description="done | question | refuse | error")
+    message: str = ""
+    prompt: str = ""
+    asked: int = 0
+    reports: list[str] = Field(default_factory=list)
+
+
+def run_planner(
+    request: str,
+    *,
+    prompt: str | None = None,
+    asked: int = 0,
+    reports: list[str] | None = None,
+    ask=None,
+    on_event=None,
+) -> PlannerResult:
+    """Модель отдаёт план → код исполняет. Без ask при вопросе возвращает status=question."""
+
+    def emit(text: str) -> None:
+        if on_event:
+            on_event(text)
+        else:
+            print(text)
+
     planner = build_planner()
-    prompt = f"Просьба:\n{request}\n\nДокументы:\n{package_text()}"
-    asked = 0
-    all_reports: list[str] = []
+    current_prompt = prompt or f"Просьба:\n{request}\n\nДокументы:\n{package_text()}"
+    asked_count = asked
+    all_reports = list(reports or [])
 
     for round_index in range(1, MAX_PLAN_ROUNDS + 1):
-        print(f"\nПлан, круг {round_index}")
-        result = planner.run_sync(prompt)
-        _print_thinking(result)
+        emit(f"План, круг {round_index}")
+        result = planner.run_sync(current_prompt)
+        if ask is None:
+            # в вебе размышление не печатаем целиком — только факт круга
+            pass
+        else:
+            _print_thinking(result)
         plan = result.output
 
         if plan.question.strip():
-            if asked >= MAX_QUESTIONS:
-                return "После двух уточнений просьба всё ещё неясна. Правка остановлена."
-            print(f"\nУточнение: {plan.question.strip()}")
-            answer = input("> ").strip()
-            if not answer:
-                sys.exit("Ответ пустой, правка остановлена.")
-            prompt = f"{prompt}\nУточнение пользователя: {answer}"
-            asked += 1
+            if asked_count >= MAX_QUESTIONS:
+                return PlannerResult(
+                    status="error",
+                    message="После двух уточнений просьба всё ещё неясна. Правка остановлена.",
+                    prompt=current_prompt,
+                    asked=asked_count,
+                    reports=all_reports,
+                )
+            question = plan.question.strip()
+            if ask is None:
+                return PlannerResult(
+                    status="question",
+                    message=question,
+                    prompt=current_prompt,
+                    asked=asked_count,
+                    reports=all_reports,
+                )
+            emit(f"Уточнение: {question}")
+            answer = ask(question)
+            if not str(answer).strip():
+                return PlannerResult(
+                    status="error",
+                    message="Ответ пустой, правка остановлена.",
+                    prompt=current_prompt,
+                    asked=asked_count,
+                    reports=all_reports,
+                )
+            current_prompt = f"{current_prompt}\nУточнение пользователя: {str(answer).strip()}"
+            asked_count += 1
             continue
 
         if plan.refuse.strip():
-            return f"Правка остановлена: {plan.refuse.strip()}"
+            return PlannerResult(
+                status="refuse",
+                message=plan.refuse.strip(),
+                prompt=current_prompt,
+                asked=asked_count,
+                reports=all_reports,
+            )
 
         if plan.summary.strip():
-            print(plan.summary.strip())
+            emit(plan.summary.strip())
 
         if not plan.steps:
             if plan.done:
-                return plan.summary.strip() or "План пустой, менять нечего."
-            return "Модель не дала команд и не завершила правку."
+                return PlannerResult(
+                    status="done",
+                    message=plan.summary.strip() or "План пустой, менять нечего.",
+                    prompt=current_prompt,
+                    asked=asked_count,
+                    reports=all_reports,
+                )
+            return PlannerResult(
+                status="error",
+                message="Модель не дала команд и не завершила правку.",
+                prompt=current_prompt,
+                asked=asked_count,
+                reports=all_reports,
+            )
 
-        reports = execute_plan(plan.steps)
-        all_reports.extend(reports)
-        failed = [line for line in reports if _step_failed(line)]
+        step_reports = execute_plan(plan.steps, on_event=on_event)
+        all_reports.extend(step_reports)
+        failed = [line for line in step_reports if _step_failed(line)]
 
         if plan.done and not failed:
-            return plan.summary.strip() or "\n".join(all_reports)
+            return PlannerResult(
+                status="done",
+                message=plan.summary.strip() or "\n".join(all_reports),
+                prompt=current_prompt,
+                asked=asked_count,
+                reports=all_reports,
+            )
 
         if failed:
-            print(f"Ошибки шагов: {len(failed)}. Отправляю модели на доработку.")
+            emit(f"Ошибки шагов: {len(failed)}. Отправляю модели на доработку.")
 
         follow = (
             "Часть шагов завершилась ошибкой. Исправь только упавшие команды, удачные не повторяй.\n"
@@ -670,7 +780,7 @@ def run_planner(request: str) -> str:
             if failed
             else "Продолжи: верни следующие steps или done=true, если просьба уже выполнена."
         )
-        prompt = (
+        current_prompt = (
             f"Просьба:\n{request}\n\n"
             "Уже выполнено:\n"
             + "\n".join(all_reports)
@@ -680,7 +790,13 @@ def run_planner(request: str) -> str:
             + follow
         )
 
-    return "Достигнут предел кругов плана. Часть правок могла уже примениться:\n" + "\n".join(all_reports)
+    return PlannerResult(
+        status="error",
+        message="Достигнут предел кругов плана. Часть правок могла уже примениться:\n" + "\n".join(all_reports),
+        prompt=current_prompt,
+        asked=asked_count,
+        reports=all_reports,
+    )
 
 
 def main() -> None:
@@ -690,8 +806,23 @@ def main() -> None:
             'Напиши правку аргументом, например:\n'
             '  ./venv/bin/python agent.py "Замени покупателя на Смирнова Савелия Савельевича"'
         )
-    prepare_results()
-    print(run_planner(request))
+    try:
+        prepare_results()
+    except RuntimeError as error:
+        sys.exit(str(error))
+
+    def ask(question: str) -> str:
+        print(f"\nУточнение: {question}")
+        answer = input("> ").strip()
+        if not answer:
+            sys.exit("Ответ пустой, правка остановлена.")
+        return answer
+
+    outcome = run_planner(request, ask=ask)
+    if outcome.status == "refuse":
+        print(f"Правка остановлена: {outcome.message}")
+    else:
+        print(outcome.message)
     print(f"\nИсходники в {SOURCE.name} не менялись. Скорректированный пакет: {OUTPUT}")
 
 
