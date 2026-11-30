@@ -31,7 +31,7 @@ from pydantic import BaseModel, Field
 from pydantic_ai import Agent
 from pydantic_ai.messages import ThinkingPart
 from pydantic_ai.models.openai import OpenAIChatModel
-from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+from pydantic_ai.providers.openai import OpenAIProvider
 
 import sheets
 
@@ -515,7 +515,7 @@ def yandex_model() -> OpenAIChatModel:
         timeout=180.0,
         default_headers={"x-data-logging-enabled": "false"},
     )
-    provider = OpenAICompatibleProvider("yandex", openai_client=client)
+    provider = OpenAIProvider(openai_client=client)
     model_name = os.getenv("YANDEX_MODEL", f"gpt://{folder_id}/yandexgpt/latest")
     return OpenAIChatModel(model_name, provider=provider)
 
